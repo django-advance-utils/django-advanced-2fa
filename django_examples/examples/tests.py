@@ -1138,3 +1138,30 @@ class MalformedCookieTest(UserMixin, TestCase):
         response = self.client.post(reverse('auth:login'), test_user)
         assert response.status_code == 200
         assert not _logged_in(self.client)
+
+
+class WebAuthnOriginTest(TestCase):
+    """The origin a passkey is checked against: http only on localhost and its subdomains."""
+
+    def _origin(self, host, secure=False):
+        view = WebAuthnMixin()
+        view.request = RequestFactory().get('/', HTTP_HOST=host, secure=secure)
+        return view.get_origin()
+
+    @override_settings(ALLOWED_HOSTS=['*'])
+    def test_localhost_and_its_subdomains_may_use_http(self):
+        assert self._origin('localhost') == 'http://localhost'
+        assert self._origin('localhost:8000') == 'http://localhost:8000'
+        assert self._origin('tenant.app.localhost:8001') == 'http://tenant.app.localhost:8001'
+
+    @override_settings(ALLOWED_HOSTS=['*'])
+    def test_every_other_host_is_https(self):
+        for host in ('example.com', 'localhost.example.com', 'localhost.example.com:8000', 'evil-localhost.com',
+                     'notlocalhost', 'localhost.', 'tenant.localhost.', '[::1]:8000'):
+            with self.subTest(host=host):
+                assert self._origin(host) == 'https://' + host
+
+    @override_settings(ALLOWED_HOSTS=['*'])
+    def test_a_secure_request_is_https_even_on_localhost(self):
+        assert self._origin('localhost', secure=True) == 'https://localhost'
+        assert self._origin('tenant.app.localhost', secure=True) == 'https://tenant.app.localhost'
