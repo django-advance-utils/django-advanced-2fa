@@ -102,11 +102,21 @@ class ModalPasswordResetView(CustomiseMixin, SuccessRedirectMixin, FormModal, Pa
 
     def form_valid(self, form):
         form.save()
-        user_cache = authenticate(self.request, username=form.user.username,
-                                  password=form.cleaned_data['new_password1'])
-        if user_cache is None:
+        # Only a part login this request makes may send the user to the second factor: one left in the session by an
+        # earlier, abandoned sign-in could be somebody else's.
+        CookieBackend.delete_part_login(self.request)
+        user = authenticate(self.request, username=form.user.username, password=form.cleaned_data['new_password1'])
+        if CookieBackend.get_part_login(self.request):
+            # The 2FA backend wants a second factor. Checked before the user authenticate() returned, which is not
+            # None where a backend listed after it (a plain ModelBackend) accepted the password anyway: signing that
+            # user in would skip the second factor.
             return self.two_factor_response()
-        auth_login(self.request, self.user)
+        if user is None:
+            # The password is changed, but it may not sign this user in here (an Entra-only user, say).
+            return self.success_response()
+        # The user authenticate() returned, which records the backend that accepted it: self.user has none, and
+        # with more than one backend configured login() refuses to guess.
+        auth_login(self.request, user)
         return self.success_response()
 
 
