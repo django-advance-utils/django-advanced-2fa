@@ -3,7 +3,7 @@ import json
 from time import time
 from unittest import mock
 from django.conf import settings
-from django.contrib.auth import BACKEND_SESSION_KEY, get_user_model
+from django.contrib.auth import BACKEND_SESSION_KEY, SESSION_KEY, get_user_model
 from django.contrib.auth.models import Group, Permission
 from django.shortcuts import resolve_url
 from django.test import RequestFactory, TestCase, override_settings
@@ -1165,3 +1165,115 @@ class WebAuthnOriginTest(TestCase):
     def test_a_secure_request_is_https_even_on_localhost(self):
         assert self._origin('localhost', secure=True) == 'https://localhost'
         assert self._origin('tenant.app.localhost', secure=True) == 'https://tenant.app.localhost'
+
+
+class PasswordResetSignInTest(UserMixin, TestCase):
+    """Setting a new password from a reset link signs the user in, or sends them on to the second factor.
+
+    A project may list a plain ModelBackend after the 2FA backend. For a user who owes a second factor, the 2FA
+    backend parks a part login and returns None, and ModelBackend then accepts the password, so ``authenticate()``
+    returns the user all the same. Signing that user in would skip the second factor.
+    """
+    two_backends = ['modal_2fa.auth.CookieBackend', 'django.contrib.auth.backends.ModelBackend']
+    new_password = 'A new password 4 the reset'
+
+    def reset_password(self, user):
+        from django.contrib.auth.tokens import default_token_generator
+        from django.utils.encoding import force_bytes
+        from django.utils.http import urlsafe_base64_encode
+        url = reverse('auth:password_reset_confirm', kwargs={
+            'uidb64': urlsafe_base64_encode(force_bytes(user.pk)), 'token': default_token_generator.make_token(user)})
+        response = self.client.get(url)  # swaps the token for one kept in the session, as Django's view does
+        assert response.status_code == 302
+        return self.client.post(response.url, {'new_password1': self.new_password, 'new_password2': self.new_password})
+
+    def assert_sent_to_second_factor(self, response, user):
+        assert response.status_code == 200
+        assert SESSION_KEY not in self.client.session
+        assert self.client.session[CookieBackend.part_login_key] == user.username
+        assert reverse('auth:auth_2fa') in response.content.decode()
+        user.refresh_from_db()
+        assert user.check_password(self.new_password)
+
+    def test_a_user_owing_a_second_factor_is_sent_to_it_with_two_backends(self):
+        with override_settings(AUTHENTICATION_BACKENDS=self.two_backends):
+            user = self.create_TOTP_user()
+            self.assert_sent_to_second_factor(self.reset_password(user), user)
+
+    def test_a_user_owing_a_second_factor_is_sent_to_it_with_one_backend(self):
+        user = self.create_TOTP_user()
+        self.assert_sent_to_second_factor(self.reset_password(user), user)
+
+    def test_a_user_without_2fa_is_signed_in_with_two_backends(self):
+        # Before the fix this raised "You have multiple authentication backends configured...".
+        with override_settings(AUTHENTICATION_BACKENDS=self.two_backends):
+            user = self.create_user()
+            response = self.reset_password(user)
+            assert response.status_code == 200
+            assert self.client.session[SESSION_KEY] == str(user.pk)
+            assert self.client.session[BACKEND_SESSION_KEY] in self.two_backends
+            assert self.client.get(reverse('protected')).status_code == 200
+
+    def test_a_user_without_2fa_is_signed_in_with_one_backend(self):
+        user = self.create_user()
+        self.reset_password(user)
+        assert self.client.session[SESSION_KEY] == str(user.pk)
+        assert self.client.get(reverse('protected')).status_code == 200
+
+    def test_an_older_part_login_does_not_send_the_user_to_somebody_elses_second_factor(self):
+        with override_settings(AUTHENTICATION_BACKENDS=self.two_backends):
+            other = self.create_user(username='other@test.com')
+            session = self.client.session
+            session[CookieBackend.part_login_key] = other.username
+            session.save()
+            user = self.create_user()
+            self.reset_password(user)
+            assert self.client.session[SESSION_KEY] == str(user.pk)
+            assert CookieBackend.part_login_key not in self.client.session
+
+    def test_an_entra_only_user_is_not_signed_in_with_two_backends(self):
+        with override_settings(AUTHENTICATION_BACKENDS=self.two_backends,
+                               AUTHENTICATION_CUSTOMISATION='examples.tests.SsoOnlyCustomise'):
+            user = self.create_TOTP_user()
+            response = self.reset_password(user)
+            assert response.status_code == 200
+            assert SESSION_KEY not in self.client.session
+            assert CookieBackend.part_login_key not in self.client.session
+
+
+@override_settings(AUTHENTICATION_BACKENDS=PasswordResetSignInTest.two_backends)
+class TwoBackendLoginTest(UserMixin, TestCase):
+    """Signing in with a plain ModelBackend listed after the 2FA backend still asks for the second factor.
+
+    The 2FA backend parks a part login and returns None, and ModelBackend then accepts the password, so the form is
+    valid either way.
+    """
+
+    def test_a_user_owing_a_second_factor_is_sent_to_it(self):
+        user = self.create_TOTP_user()
+        response = self.client.post(reverse('auth:login'), test_user)
+        assert response.status_code == 200
+        assert SESSION_KEY not in self.client.session
+        assert self.client.session[CookieBackend.part_login_key] == user.username
+        assert reverse('auth:auth_2fa') in response.content.decode()
+        assert self.client.get(reverse('protected')).status_code == 302
+
+    def test_the_second_factor_then_signs_them_in(self):
+        self.create_TOTP_user()
+        self.client.post(reverse('auth:login'), test_user)
+        response = self.client.post(reverse('auth:auth_2fa'), {'code': '154567'})
+        assert response.status_code == 200
+        assert self.client.session['authentication_method'] == '2fa'
+        assert self.client.get(reverse('protected')).status_code == 200
+
+    def test_a_user_without_2fa_is_signed_in(self):
+        self.create_user()
+        self.client.post(reverse('auth:login'), test_user)
+        assert self.client.get(reverse('protected')).status_code == 200
+
+    @override_settings(AUTHENTICATION_CUSTOMISATION='examples.tests.SsoOnlyCustomise')
+    def test_an_entra_only_user_is_refused_without_counting_a_failure(self):
+        user = self.create_user()
+        self.client.post(reverse('auth:login'), test_user)
+        assert SESSION_KEY not in self.client.session
+        assert not FailedLoginAttempt.objects.filter(user=user).exists()
