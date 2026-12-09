@@ -111,8 +111,9 @@ class ModalPasswordResetView(CustomiseMixin, SuccessRedirectMixin, FormModal, Pa
             # None where a backend listed after it (a plain ModelBackend) accepted the password anyway: signing that
             # user in would skip the second factor.
             return self.two_factor_response()
-        if user is None:
-            # The password is changed, but it may not sign this user in here (an Entra-only user, say).
+        if user is None or not get_custom_auth().password_login_allowed(user):
+            # The password is changed, but it may not sign this user in here. An Entra-only user is refused by the
+            # 2FA backend, but a ModelBackend listed after it accepts the password, so the policy is asked again.
             return self.success_response()
         # The user authenticate() returned, which records the backend that accepted it: self.user has none, and
         # with more than one backend configured login() refuses to guess.
@@ -434,6 +435,15 @@ class ModalLoginView(CustomiseMixin, SuccessRedirectMixin, FormModal, LoginView)
         return kwargs
 
     def form_valid(self, form):
+        # With a plain ModelBackend listed after the 2FA backend, the form is valid even when the 2FA backend refused
+        # the password: ModelBackend accepted it. So what the 2FA backend decided is asked again here.
+        if CookieBackend.get_part_login(self.request):  # made by this POST: dispatch clears any older one
+            # A second factor is owed. The failed-attempt counter is left as it is, as in form_invalid.
+            return self.two_factor_response()
+        if not get_custom_auth().password_login_allowed(form.get_user()):
+            self._sso_only = True  # refused by policy, not a wrong password: not counted toward the lockout
+            form.add_error(None, self.sso_only_message)
+            return self.form_invalid(form)
         LoginView.form_valid(self, form)
         response = self.success_response()
         FailedLoginAttempt.clear_failed_attempts(self.request, self._user)

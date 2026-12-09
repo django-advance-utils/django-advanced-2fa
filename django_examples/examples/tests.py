@@ -1230,3 +1230,50 @@ class PasswordResetSignInTest(UserMixin, TestCase):
             self.reset_password(user)
             assert self.client.session[SESSION_KEY] == str(user.pk)
             assert CookieBackend.part_login_key not in self.client.session
+
+    def test_an_entra_only_user_is_not_signed_in_with_two_backends(self):
+        with override_settings(AUTHENTICATION_BACKENDS=self.two_backends,
+                               AUTHENTICATION_CUSTOMISATION='examples.tests.SsoOnlyCustomise'):
+            user = self.create_TOTP_user()
+            response = self.reset_password(user)
+            assert response.status_code == 200
+            assert SESSION_KEY not in self.client.session
+            assert CookieBackend.part_login_key not in self.client.session
+
+
+@override_settings(AUTHENTICATION_BACKENDS=PasswordResetSignInTest.two_backends)
+class TwoBackendLoginTest(UserMixin, TestCase):
+    """Signing in with a plain ModelBackend listed after the 2FA backend still asks for the second factor.
+
+    The 2FA backend parks a part login and returns None, and ModelBackend then accepts the password, so the form is
+    valid either way.
+    """
+
+    def test_a_user_owing_a_second_factor_is_sent_to_it(self):
+        user = self.create_TOTP_user()
+        response = self.client.post(reverse('auth:login'), test_user)
+        assert response.status_code == 200
+        assert SESSION_KEY not in self.client.session
+        assert self.client.session[CookieBackend.part_login_key] == user.username
+        assert reverse('auth:auth_2fa') in response.content.decode()
+        assert self.client.get(reverse('protected')).status_code == 302
+
+    def test_the_second_factor_then_signs_them_in(self):
+        self.create_TOTP_user()
+        self.client.post(reverse('auth:login'), test_user)
+        response = self.client.post(reverse('auth:auth_2fa'), {'code': '154567'})
+        assert response.status_code == 200
+        assert self.client.session['authentication_method'] == '2fa'
+        assert self.client.get(reverse('protected')).status_code == 200
+
+    def test_a_user_without_2fa_is_signed_in(self):
+        self.create_user()
+        self.client.post(reverse('auth:login'), test_user)
+        assert self.client.get(reverse('protected')).status_code == 200
+
+    @override_settings(AUTHENTICATION_CUSTOMISATION='examples.tests.SsoOnlyCustomise')
+    def test_an_entra_only_user_is_refused_without_counting_a_failure(self):
+        user = self.create_user()
+        self.client.post(reverse('auth:login'), test_user)
+        assert SESSION_KEY not in self.client.session
+        assert not FailedLoginAttempt.objects.filter(user=user).exists()
