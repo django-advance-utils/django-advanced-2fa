@@ -441,8 +441,9 @@ class ModalLoginView(CustomiseMixin, SuccessRedirectMixin, FormModal, LoginView)
             # A second factor is owed. The failed-attempt counter is left as it is, as in form_invalid.
             return self.two_factor_response()
         if not get_custom_auth().password_login_allowed(form.get_user()):
+            if not self._sso_only:  # where Microsoft sign-in is configured, the form already shows the message
+                form.add_error(None, self.sso_only_message)
             self._sso_only = True  # refused by policy, not a wrong password: not counted toward the lockout
-            form.add_error(None, self.sso_only_message)
             return self.form_invalid(form)
         LoginView.form_valid(self, form)
         response = self.success_response()
