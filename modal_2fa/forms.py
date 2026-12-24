@@ -1,8 +1,10 @@
+﻿from base64 import b32encode
 from io import BytesIO
 import qrcode
 
 from qrcode.image.svg import SvgPathFillImage
 
+from django.conf import settings
 from django.contrib.auth import authenticate
 from django.contrib.auth import get_user_model
 from django.contrib.auth.forms import SetPasswordForm, AuthenticationForm, PasswordResetForm, PasswordChangeForm
@@ -11,7 +13,11 @@ from django.forms.fields import CharField, BooleanField
 from django.template.loader import render_to_string
 from django.utils.safestring import mark_safe
 
-from crispy_forms.layout import Field, HTML
+try:
+    from django_modals.layout import HTML
+    from django_modals.fields import FieldEx as Field
+except ImportError:  # django-nested-modals < 0.1 renders with crispy-forms
+    from crispy_forms.layout import Field, HTML
 
 from django_modals.helper import crispy_modal_link
 from django_modals.forms import CrispyFormMixin, CrispyForm
@@ -37,6 +43,14 @@ class CrispyLoginForm(CrispyFormMixin, AuthenticationForm):
         self.locked = locked
         self.sso_only = sso_only
         super().__init__(*args, **kwargs)
+
+    def clean(self):
+        if self.locked:
+            # Server-side guard: post_init only hides the fields. A crafted POST
+            # with the right password while locked must still be refused, or the
+            # lockout is cosmetic.
+            raise ValidationError(self.locked)
+        return super().clean()
 
     def post_init(self, *args, **kwargs):
         if self.locked:
@@ -67,7 +81,8 @@ class Form2FA(CrispyForm):
     code = CharField(widget=TextInput(attrs={'autocomplete': 'off'}))
     remember = BooleanField(label='Remember device', required=False)
 
-    passkey_only_message = 'This account signs in with a passkey. Use it on the device you registered it on.'
+    unavailable_message = ('The second factor set up on this account cannot be used here. If it is a passkey, sign in at '
+                           'the address you registered it on; otherwise ask your administrator to reset it.')
 
     @staticmethod
     def get_qr_code(device):
@@ -77,6 +92,19 @@ class Form2FA(CrispyForm):
         svg.seek(0)
         return mark_safe(svg.read().decode('UTF-8'))
 
+    @staticmethod
+    def manual_key(device):
+        """The secret as authenticator apps accept it typed in (base32, grouped
+        in fours) -- for a user on the same device as the app, or with no
+        camera. The same value the QR code carries."""
+        key = b32encode(device.bin_key).decode()
+        return ' '.join(key[i:i + 4] for i in range(0, len(key), 4))
+
+    @staticmethod
+    def totp_issuer(device):
+        issuer = getattr(settings, 'OTP_TOTP_ISSUER', None)
+        return issuer(device) if callable(issuer) else issuer
+
     def post_init(self, *args, **kwargs):
         self.buttons = []
         if self.locked:
@@ -84,25 +112,65 @@ class Form2FA(CrispyForm):
             # submit button. Enforcement is in clean() -- this is just the UI.
             self.no_buttons = True
             return (HTML(f'<div class="alert alert-danger">{self.locked}</div>'),)
-        if self.device is None:
-            # The user's second factor is a passkey: no code to enter, and no authenticator app to set up here.
-            self.buttons += [self.button('Cancel', dict(function='post_modal', button='cancel'), self.cancel_class)]
-            for name in ('code', 'remember'):
-                self.fields.pop(name, None)
-            return (HTML(f'<p>{self.passkey_only_message}</p>'), HTML(web_authn_script()))
-        if not self.device.confirmed:
-            new_device = (HTML(render_to_string('modal_2fa/new_totp.html', {'svg': self.get_qr_code(self.device)})),
-                          HTML(web_authn_script()))
+        cancel = self.button('Cancel', dict(function='post_modal', button='cancel'), self.cancel_class)
+        if self.factor_mode == 'unavailable':
+            # The user has a second factor, but not one that can be checked here (a passkey made for another
+            # host, say). Setting up a new one would let whoever holds the password in, so there is only a way out.
+            del self.fields['code']
+            del self.fields['remember']
+            self.buttons.append(cancel)
+            return (HTML(f'<p>{self.unavailable_message}</p>'),)
+        if self.factor_mode == 'choice':
+            # First-time setup: no fields at all -- either factor is set up via
+            # its own button and clean() refuses anything else.
+            del self.fields['code']
+            del self.fields['remember']
+            if self.allow_passkeys:
+                self.buttons.append(self.button('Set up a passkey',
+                                                dict(function='post_modal', button='setup_passkey'), 'btn-primary'))
+            if self.allow_totp:
+                self.buttons.append(self.button('Use an authenticator app',
+                                                dict(function='post_modal', button='setup_totp'), 'btn-outline-secondary'))
+            self.buttons.append(cancel)
+            return (HTML(render_to_string('modal_2fa/2fa_choice.html', {'allow_passkeys': self.allow_passkeys,
+                                                                        'allow_totp': self.allow_totp})),
+                    HTML(web_authn_script()))
+        if self.factor_mode == 'passkey_only':
+            # Verification for a user whose only factor is a passkey: the
+            # browser prompt fires on load; the button re-fires it after a
+            # cancel or timeout. No code field, so nothing to submit.
+            del self.fields['code']
+            del self.fields['remember']
+            self.buttons += [self.button('Use passkey',
+                                         dict(function='post_modal', button='use_passkey'), 'btn-primary'),
+                             cancel]
+            return (HTML(render_to_string('modal_2fa/passkey_prompt.html')), HTML(web_authn_script()))
+        if self.factor_mode == 'totp_new':
+            layout = (HTML(render_to_string('modal_2fa/new_totp.html', {
+                'svg': self.get_qr_code(self.device),
+                'secret': self.manual_key(self.device),
+                'account': self.device.user.get_username(),
+                'issuer': self.totp_issuer(self.device),
+                'digits': self.device.digits,
+            })),)
+            self.buttons.append(self.submit_button())
+            if self.back_button:
+                self.buttons.append(self.button('Back', dict(function='post_modal', button='setup_back'),
+                                                'btn-outline-secondary'))
         else:
-            new_device = (HTML(web_authn_script()),)
-        self.buttons += [self.submit_button(),
-                        self.button('Cancel', dict(function='post_modal', button='cancel'), self.cancel_class)]
+            layout = (HTML(web_authn_script()),)
+            self.buttons.append(self.submit_button())
+            if self.has_passkey:
+                self.buttons.append(self.button('Use passkey',
+                                                dict(function='post_modal', button='use_passkey'),
+                                                'btn-outline-primary'))
+        self.buttons.append(cancel)
         if not self.allowed_remember:
             # noinspection PyTypeChecker
             del self.fields['remember']
-            return *new_device, Field('code')
+            return *layout, Field('code')
         else:
-            return *new_device, Field('code', 'remember')
+            return *layout, Field('code', 'remember')
 
     def clean(self):
         super(Form2FA, self).clean()
@@ -110,23 +178,45 @@ class Form2FA(CrispyForm):
             # Server-side guard: reject even a crafted POST carrying a code while
             # locked, regardless of what post_init chose to render.
             raise ValidationError(self.locked)
-        if self.device is None:
-            # Server-side guard: with no TOTP device there is no code that can pass, whatever is posted.
-            raise ValidationError(self.passkey_only_message)
-        if 'code' in self.cleaned_data:
-            if not authenticate(self.request, device=self.device, token=self.cleaned_data['code']):
-                raise ValidationError('Incorrect Code')
-            else:
-                self.device.confirmed = True
-                self.device.save()
+        if self.factor_mode not in ('totp', 'totp_new'):
+            # The code field is deleted in the other modes, so an empty POST
+            # would otherwise validate and reach form_valid -> auth_login with
+            # no second factor at all.
+            raise ValidationError('Choose a verification method')
+        if 'code' not in self.cleaned_data:
+            raise ValidationError('Enter code')
+        if not authenticate(self.request, device=self.device, token=self.cleaned_data['code']):
+            raise ValidationError('Incorrect Code')
+        self.device.confirmed = True
+        self.device.save()
         return self.cleaned_data
 
-    def __init__(self, request, device, *args, allowed_remember=True, locked=None, **kwargs):
+    def __init__(self, request, device=None, *args, mode='totp', allowed_remember=True, locked=None,
+                 has_passkey=False, back_button=False, allow_passkeys=True, allow_totp=True, **kwargs):
         self.request = request
         self.device = device
+        self.factor_mode = mode
         self.allowed_remember = allowed_remember
         self.locked = locked
+        self.has_passkey = has_passkey
+        self.back_button = back_button
+        self.allow_passkeys = allow_passkeys
+        self.allow_totp = allow_totp
         super(Form2FA, self).__init__(*args, **kwargs)
+
+
+class PasskeyNameForm(CrispyForm):
+    class Meta:
+        modal_title = 'Name passkey'
+
+    name = CharField(max_length=60, label='Name')
+
+    def post_init(self, *args, **kwargs):
+        self.buttons.append(self.submit_button())
+        self.buttons.append(self.button('Skip', dict(function='post_modal', button='cancel'), self.cancel_class))
+        return (HTML('<p>Passkey added. Give it a name so you can recognise it later '
+                     '(e.g. "Work laptop" or "iPhone").</p>'),
+                Field('name'))
 
 
 class RememberCookieForm(CrispyForm):

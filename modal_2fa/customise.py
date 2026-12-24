@@ -7,10 +7,12 @@ from django.contrib.auth.views import PasswordResetView
 from .urls import make_url_patterns, pattern_dict
 from .auth import Modal2FA
 from .models import RememberDeviceCookie
+from .notify import SECURITY_EVENTS, event_message, send_security_change_email
 from .microsoft import MicrosoftCustomiseMixin, register_microsoft_urls
+from .wagtail_auth import WagtailCustomiseMixin, wagtail_url_patterns
 
 
-class CustomiseAuth(MicrosoftCustomiseMixin):
+class CustomiseAuth(MicrosoftCustomiseMixin, WagtailCustomiseMixin):
     """Per-project configuration hook for modal_2fa.
 
     Consumers subclass this and point ``settings.AUTHENTICATION_CUSTOMISATION``
@@ -24,6 +26,10 @@ class CustomiseAuth(MicrosoftCustomiseMixin):
       - ``user_2fa_optional(user) -> bool``       @staticmethod  — is 2FA optional for this user (default True)
       - ``two_factor_enabled(request) -> bool``  @staticmethod  — does 2FA apply to this request at all (default True)
       - ``password_login_allowed(user) -> bool``  @staticmethod  — may this user log in with a password (default True)
+      - ``allow_passkeys(user) -> bool``          @staticmethod  — may this user register and sign in with passkeys
+      - ``allow_totp(user) -> bool``              @staticmethod  — may this user enrol an authenticator app
+      - ``passkey_user_verification(user) -> str`` / ``passkey_resident_key(user) -> str``  @staticmethod
+        — WebAuthn requirements ('discouraged' / 'preferred' / 'required')
       - ``allowed_remember(user) -> bool``        @staticmethod  — show the "remember this device" option
       - ``max_cookies(user) -> int``            @staticmethod  — max trusted devices per user (default 2)
       - ``remember_days(user, request=None) -> int``  @staticmethod  — days a trusted device skips 2FA (default 365)
@@ -32,6 +38,8 @@ class CustomiseAuth(MicrosoftCustomiseMixin):
       - ``webauthn_rp_name(request) -> str``    @staticmethod  — name the authenticator shows (default WEBAUTHN_RP_NAME)
       - ``is_ip_excluded(ip) -> bool``          @classmethod   — exempt an IP/CIDR from the shared-IP lockout
       - ``excluded_ips: list[str]``             class attr     — IPs/CIDRs feeding the default is_ip_excluded
+      - ``factor_management_methods: tuple[str]`` class attr   — authentication_method values allowed to manage
+        second factors without a step-up (default ``('2fa', 'microsoft')``; 'cookie' is deliberately excluded)
 
     Access hooks — note these take ``(user, request=None)``, not ``user`` alone
     like the policy hooks above. ``request`` is supplied whenever the caller has
@@ -44,6 +52,13 @@ class CustomiseAuth(MicrosoftCustomiseMixin):
 
     URL hook:
       - ``override_views() -> dict``            @staticmethod  — replace any name->(route, view) in pattern_dict
+
+    Wagtail (all inert unless the prefix is set — see wagtail_auth.py):
+      - ``wagtail_admin_prefix: str | None``    class attr     — prefix wagtailadmin_urls is mounted at, e.g. 'cms/'.
+        Setting it makes paths() shadow Wagtail's own login/logout/password-reset URLs, and enables
+        ``modal_2fa.wagtail_auth.Wagtail2FAMiddleware``. The include must sit *above* the Wagtail one.
+      - ``wagtail_2fa_methods: tuple[str]``     class attr     — authentication_method values the middleware
+        accepts for the Wagtail admin (default ``('2fa', 'microsoft')``)
 
     Email template attributes (read by the relevant auth views):
       - ``invite_email_template`` / ``invite_txt_email_template`` / ``invite_subject_template``
@@ -58,12 +73,29 @@ class CustomiseAuth(MicrosoftCustomiseMixin):
     reset_password_txt_email_template = 'modal_2fa/emails/password_reset_email.html'
     reset_password_subject_template = 'modal_2fa/emails/password_reset_subject.txt'
 
+    # Security-change notifications: the account owner is emailed whenever a
+    # passkey, authenticator app or trusted device is added or removed, 2FA is
+    # removed or reset, or the password changes. Set False to turn them off, or
+    # override notify_security_change() to reword, log or route them elsewhere.
+    security_notifications = True
+    security_notification_email_template = None
+    security_notification_txt_email_template = 'modal_2fa/emails/security_change.txt'
+    security_notification_subject_template = 'modal_2fa/emails/security_change_subject.txt'
+    security_events = dict(SECURITY_EVENTS)   # event -> message; '{name}' is the passkey/device name
+
     # IP allowlist for the brute-force lockout. Addresses / CIDR ranges here are
     # never blocked by the *shared-IP* lockout (e.g. trusted office / VPN / NAT
     # egress, where one bad actor would otherwise lock out everyone). The
     # per-user lockout still applies. Consumers can either set this list or
     # override is_ip_excluded() for dynamic logic.
     excluded_ips = []   # e.g. ['10.0.0.0/24', '203.0.113.5']
+
+    # Sessions that may add, change or remove second factors (and trusted
+    # devices) directly. Any other session of a user who has a factor -- a
+    # trusted-device cookie login, or one from before the user enrolled -- is
+    # sent through the 2FA modal first, so it can't enrol a factor of its own
+    # and upgrade itself to '2fa'.
+    factor_management_methods = ('2fa', 'microsoft')
 
     @classmethod
     def is_ip_excluded(cls, ip_address):
@@ -80,6 +112,20 @@ class CustomiseAuth(MicrosoftCustomiseMixin):
             except ValueError:
                 continue   # ignore malformed allowlist entries rather than 500
         return False
+
+    @classmethod
+    def notify_security_change(cls, request, user, event, name=None):
+        """Called after every change to ``user``'s sign-in security (see
+        ``security_events`` for the event names). ``request`` is the request
+        that made the change -- for an administrator reset, the admin's.
+        Exceptions are logged and swallowed by the caller; the change has
+        already happened."""
+        if not cls.security_notifications or not user.email:
+            return
+        send_security_change_email(request, user, event, event_message(event, name, cls.security_events),
+                                   cls.security_notification_subject_template,
+                                   cls.security_notification_txt_email_template,
+                                   cls.security_notification_email_template)
 
     @staticmethod
     def override_views():
@@ -104,7 +150,9 @@ class CustomiseAuth(MicrosoftCustomiseMixin):
             patterns['force_logout'] = ('force-logout/<slug:slug>/', ForceLogoutModal)
         register_microsoft_urls(patterns)
         patterns.update(cls.override_views())
-        return make_url_patterns(patterns)
+        # The Wagtail shadow routes live at the project root, not under auth/,
+        # so they are appended to the returned list rather than to pattern_dict.
+        return make_url_patterns(patterns) + wagtail_url_patterns(cls)
 
     @staticmethod
     def customise_view(view):
@@ -132,8 +180,63 @@ class CustomiseAuth(MicrosoftCustomiseMixin):
     def user_2fa_optional(user):
         """Whether 2FA is optional for ``user`` (default True).
 
-        Return False to force a user without a TOTP/WebAuthn device through 2FA
-        setup rather than letting them log in with a password alone.
+        Return False to force a user without a second factor (passkey or TOTP)
+        through 2FA setup rather than letting them log in with a password alone.
+
+        NOTE: the demo project's ``ExampleCustomise`` overrides this hook --
+        when testing with ``django_examples``, change it there, not here.
+        """
+        return True
+
+    @staticmethod
+    def allow_passkeys(user):
+        """Whether ``user`` may register and use passkeys (default True).
+
+        Return False to hide the passkey option from the 2FA setup screen and
+        the "Add passkey" button from Passkeys & trusted devices, and to stop
+        the user's existing passkeys counting as a second factor: they can't
+        sign in with them, and are offered setup (authenticator app, if
+        allowed) instead. The option is also disabled automatically when the
+        ``webauthn`` package isn't installed.
+        """
+        return True
+
+    @staticmethod
+    def passkey_user_verification(user):
+        """User-verification requirement for passkey registration and login:
+        'discouraged' (default), 'preferred' or 'required'.
+
+        Passkeys here are a *second* factor -- the password has already been
+        entered -- so a touch proving possession is the point. 'discouraged'
+        keeps hardware keys touch-only; anything stronger makes browsers demand
+        the key's PIN (and Windows will force PIN setup on a PIN-less key).
+        Platform authenticators (Windows Hello, Face ID) verify the user
+        regardless. Raise it if passkeys must stand alone, e.g. for a future
+        passwordless flow.
+        """
+        return 'discouraged'
+
+    @staticmethod
+    def passkey_resident_key(user):
+        """Resident-key (discoverable credential) preference for new passkey
+        registrations: 'discouraged' (default), 'preferred' or 'required'.
+
+        'discouraged' keeps hardware security keys (YubiKeys etc.) registerable
+        without a PIN -- Windows in particular escalates anything stronger into
+        mandatory PIN setup on the key. Platform authenticators create synced
+        discoverable passkeys regardless of this value. Raise it only if you
+        plan a passwordless flow that must include hardware keys.
+        """
+        return 'discouraged'
+
+    @staticmethod
+    def allow_totp(user):
+        """Whether ``user`` may enrol an authenticator app (default True).
+
+        Return False to remove the authenticator-app option from the 2FA setup
+        screen and the "Change / Set up authenticator app" menu entry, leaving
+        passkeys as the only second factor on offer. An app the user already
+        enrolled keeps working for sign-in.
         """
         return True
 

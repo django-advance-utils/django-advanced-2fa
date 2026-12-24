@@ -1,30 +1,32 @@
 from ajax_helpers.mixins import ajax_method
 from ajax_helpers.utils import is_ajax
-from django.conf import settings
 from django.core.handlers.wsgi import WSGIRequest
 from django.contrib.auth import login as auth_login, logout as auth_logout
 from django.contrib.auth import get_user_model, authenticate
 from django.contrib.auth.views import PasswordResetConfirmView, LoginView, PasswordResetView, PasswordChangeView
+from django.core.exceptions import PermissionDenied
 from django.db.models import ObjectDoesNotExist
 from django.http import HttpResponseForbidden, HttpResponseRedirect
 from django.urls import reverse
-from django.utils.http import urlencode
 from django.utils.safestring import mark_safe
 from django.template.loader import render_to_string
 from django_modals.messages import AjaxMessagesMixin
 
+from django_otp import devices_for_user
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
 from django_modals.helper import modal_button_method, modal_button, ajax_modal_replace
 
 from django_modals.modals import FormModal, Modal
 
-from .backends import CookieBackend, has_second_factor
+from .backends import CookieBackend, has_second_factor, user_code_device, user_has_totp
 from .models import RememberDeviceCookie, FailedLoginAttempt, WebauthnCredential
-from .utils import get_client_ip_address, get_cookie_backend_path, get_custom_auth, safe_redirect_url
+from .notify import (notify_security_change, PASSKEY_ADDED, PASSKEY_REMOVED, TOTP_ENROLLED, TOTP_CHANGED,
+                     TRUSTED_DEVICE_ADDED, TRUSTED_DEVICE_REMOVED, TWO_FACTOR_REMOVED, PASSWORD_CHANGED)
+from .utils import get_client_ip_address, get_cookie_backend_path, get_custom_auth, safe_redirect_url, two_factor_url
 from .forms import CrispyPasswordChangeForm, CrispyPasswordResetForm, CrispySetPasswordForm, CrispyLoginForm, Form2FA,\
-    RememberCookieForm
-from .webauthn import WebAuthnMixin, web_authn_script
+    RememberCookieForm, PasskeyNameForm
+from .webauthn import WebAuthnMixin, web_authn_script, get_user_authenticators
 from .microsoft import microsoft_configured
 
 UserModel = get_user_model()
@@ -37,10 +39,93 @@ class CustomiseMixin:
         self.customisation_class.customise_view(self)
 
 
+def login_redirect(view):
+    if not is_ajax(view.request):
+        return HttpResponseRedirect(reverse('auth:login'))
+    return view.command_response('redirect', url=reverse('auth:login'))
+
+
+def remove_second_factors(user):
+    """Revert ``user`` to password-only: every OTP device (confirmed or not),
+    every passkey (all rp_ids -- there is no UI to manage one registered for
+    another deployment, so it mustn't be left orphaned) and every trusted
+    device. Used by the user's own "Remove 2FA" and the administrator reset."""
+    # All kinds, not only TOTP: has_second_factor counts any that is left.
+    for device in list(devices_for_user(user, confirmed=None)):
+        device.delete()
+    WebauthnCredential.objects.filter(user=user).delete()
+    RememberDeviceCookie.objects.filter(user=user).delete()
+
+
+def describe_second_factors(user):
+    """Human-readable list of what remove_second_factors(user) would delete."""
+    removals = []
+    if user_has_totp(user):
+        removals.append('your authenticator app')
+    others = sum(not isinstance(device, TOTPDevice) for device in devices_for_user(user))
+    if others:
+        removals.append(f'{others} other code device{"s" if others > 1 else ""}')
+    passkeys = WebauthnCredential.objects.filter(user=user).count()
+    if passkeys:
+        removals.append(f'{passkeys} passkey{"s" if passkeys > 1 else ""}')
+    cookies = RememberDeviceCookie.objects.filter(user=user).count()
+    if cookies:
+        removals.append(f'{cookies} trusted device{"s" if cookies > 1 else ""}')
+    return removals
+
+
+def remove_trusted_device(request, id):
+    # Filter on the user as well as the id: ids are client-supplied and must
+    # never delete another user's row.
+    cookie = RememberDeviceCookie.objects.filter(id=id, user=request.user).first()
+    if cookie:
+        cookie.delete()
+        notify_security_change(request, request.user, TRUSTED_DEVICE_REMOVED, name=cookie.name)
+
+
+def pending_totp_device(request, user):
+    """The unconfirmed TOTPDevice behind an enrolment QR code: a fresh secret
+    per GET, while a POST verifies against the QR that was shown. If the row
+    vanished (another tab), a new secret means the code simply fails rather
+    than a crash."""
+    if request.method == 'POST':
+        device = TOTPDevice.objects.filter(user=user, confirmed=False).first()
+        if device:
+            return device
+    else:
+        TOTPDevice.objects.filter(user=user, confirmed=False).delete()
+    device = TOTPDevice(user=user, confirmed=False)
+    device.save()
+    return device
+
+
+class AuthGateMixin:
+    """Gate for the modals that manage the signed-in user's own second factors.
+
+    Being logged in isn't enough once the user has a factor: a trusted-device
+    cookie session never proved it, and enrolling a new factor here would
+    upgrade that session to '2fa'. Sessions whose authentication_method isn't
+    in factor_management_methods are sent through Modal2FA as a step-up first.
+    A user with no factor yet passes straight through so they can enrol one."""
+
+    def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return login_redirect(self)
+        # noinspection PyUnresolvedReferences
+        if (request.session.get('authentication_method') not in self.customisation_class.factor_management_methods
+                and has_second_factor(request.user, request)):
+            if not is_ajax(request):
+                return HttpResponseRedirect(two_factor_url(request.get_full_path()))
+            # After the step-up the page reloads (no `next`): the modal they
+            # asked for is reopened from the menu.
+            # noinspection PyUnresolvedReferences
+            return self.command_response('show_modal', modal=two_factor_url())
+        # noinspection PyUnresolvedReferences
+        return super().dispatch(request, *args, **kwargs)
+
+
 def auth_2fa_url(request):
-    safe_next = safe_redirect_url(request, request.GET.get('next'))
-    query_string = '?' + urlencode({'next': safe_next}) if safe_next else ''
-    return reverse('auth:auth_2fa') + query_string
+    return two_factor_url(safe_redirect_url(request, request.GET.get('next')))
 
 
 class SuccessRedirectMixin:
@@ -72,8 +157,20 @@ class ResetPasswordModal(CustomiseMixin, FormModal, PasswordResetView):
     form_class = CrispyPasswordResetForm
     modal_title = 'Reset Password'
     success_url = '/'
+    # Generic on purpose: it must not reveal whether the email matched a user.
+    throttled_message = 'Too many attempts. Please try again later.'
 
     def form_valid(self, form):
+        # Every request sends an email, so unthrottled this is a spam and
+        # enumeration vector. Requests count toward the same lockout as failed
+        # logins -- against the IP, and against the account the email names (if
+        # any) -- and the response is identical either way.
+        email_field = UserModel.get_email_field_name()
+        user = UserModel._default_manager.filter(**{f'{email_field}__iexact': form.cleaned_data['email']}).first()
+        if FailedLoginAttempt.check_request(self.request, user) is not True:
+            form.add_error(None, self.throttled_message)
+            return self.form_invalid(form)
+        FailedLoginAttempt.add_failed_attempt(self.request, user)
         """
         from django.contrib.auth.models import User
         from django.contrib.auth.tokens import default_token_generator
@@ -95,6 +192,7 @@ class ResetPasswordModal(CustomiseMixin, FormModal, PasswordResetView):
 class ModalPasswordResetView(CustomiseMixin, SuccessRedirectMixin, FormModal, PasswordResetConfirmView):
     form_class = CrispySetPasswordForm
     modal_title = 'Reset Password'
+    notify_password_changed = True   # off for the invite, which sets the first password
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(message='Invalid/Expired Link', **kwargs)
@@ -102,6 +200,8 @@ class ModalPasswordResetView(CustomiseMixin, SuccessRedirectMixin, FormModal, Pa
 
     def form_valid(self, form):
         form.save()
+        if self.notify_password_changed:
+            notify_security_change(self.request, form.user, PASSWORD_CHANGED)
         # Only a part login this request makes may send the user to the second factor: one left in the session by an
         # earlier, abandoned sign-in could be somebody else's.
         CookieBackend.delete_part_login(self.request)
@@ -124,6 +224,7 @@ class ModalPasswordResetView(CustomiseMixin, SuccessRedirectMixin, FormModal, Pa
 class UserInvite(ModalPasswordResetView):
     form_class = CrispySetPasswordForm
     modal_title = 'Set Password'
+    notify_password_changed = False
 
     @property
     def extra_context(self):
@@ -131,18 +232,7 @@ class UserInvite(ModalPasswordResetView):
                 mark_safe(f'<p>Welcome {self.user.username}</p>')}
 
 
-class SignedInMixin:
-    """Only for a signed-in user: these views change that user's own devices."""
-
-    def dispatch(self, request, *args, **kwargs):
-        if not request.user.is_authenticated:
-            if is_ajax(request):
-                return HttpResponseForbidden()
-            return HttpResponseRedirect(reverse('auth:login'))
-        return super().dispatch(request, *args, **kwargs)
-
-
-class ConfirmCookieModal(SignedInMixin, CustomiseMixin, SuccessRedirectMixin, FormModal):
+class ConfirmCookieModal(AuthGateMixin, CustomiseMixin, SuccessRedirectMixin, FormModal):
 
     form_class = RememberCookieForm
     modal_title = 'Name device'
@@ -162,6 +252,7 @@ class ConfirmCookieModal(SignedInMixin, CustomiseMixin, SuccessRedirectMixin, Fo
             ip=get_client_ip_address(self.request), active=True, name=form.cleaned_data['name']
         )
         remember_cookie.save()
+        notify_security_change(self.request, self.request.user, TRUSTED_DEVICE_ADDED, name=remember_cookie.name)
         response = self.success_response()
         remember_cookie.set_cookie(response, self.request)
         return response
@@ -175,52 +266,112 @@ class ConfirmCookieModal(SignedInMixin, CustomiseMixin, SuccessRedirectMixin, Fo
         context = super().get_context_data(**kwargs)
         return context
 
-    def button_remove_device(self, **_kwargs):
-        RememberDeviceCookie.objects.filter(id=self.request.POST.get('id'), user=self.request.user).delete()
+    def button_remove_device(self, id=None, **_kwargs):
+        remove_trusted_device(self.request, id)
         return self.button_refresh_modal(whole_modal=True)
 
 
-class UserDevices(SignedInMixin, WebAuthnMixin, AjaxMessagesMixin, CustomiseMixin, Modal):
+class UserDevices(AuthGateMixin, WebAuthnMixin, AjaxMessagesMixin, CustomiseMixin, Modal):
 
-    modal_title = 'Authorised Devices'
+    modal_title = 'Passkeys & trusted devices'
 
     def modal_content(self):
         RememberDeviceCookie.remove_expired(self.request.user, self.request)
         cookies = RememberDeviceCookie.objects.filter(user=self.request.user, active=True)
-        return (render_to_string('modal_2fa/database_cookies.html', dict(no_title=True, cookies=cookies))
-                + render_to_string('modal_2fa/webauthn_devices.html',
-                                   dict(webauthn=WebauthnCredential.objects.filter(user=self.request.user)))
+        return (render_to_string('modal_2fa/webauthn_devices.html',
+                                 dict(webauthn=WebauthnCredential.objects.filter(user=self.request.user)))
+                + render_to_string('modal_2fa/database_cookies.html', dict(cookies=cookies))
                 + web_authn_script())
 
-    def button_remove_device(self, **_kwargs):
-        RememberDeviceCookie.objects.filter(id=self.request.POST.get('id'), user=self.request.user).delete()
+    def button_remove_device(self, id=None, **_kwargs):
+        remove_trusted_device(self.request, id)
         return self.button_refresh_modal()
 
     def button_add_webauthn(self, **kwargs):
+        if not self.passkeys_allowed():
+            return self.command_response()
         return self.command_response(self.registration_command(self.request.user))
 
+    @ajax_method
+    def register(self, **_kwargs):
+        if not self.passkeys_allowed():
+            return self.command_response()
+        credential = self.register_credential(self.request.user)
+        if not credential:
+            return self.error_message(f'Could not add passkey<br>{self.last_error}')
+        if self.request.session.get('authentication_method') not in self.customisation_class.factor_management_methods:
+            # Only reachable for a user who had no factor (AuthGateMixin steps
+            # everyone else up first): their first passkey counts as 2FA, as it
+            # does on the login setup screen -- and the naming modal that
+            # follows would otherwise demand a step-up straight away.
+            CookieBackend.mark_2fa(self.request)
+        notify_security_change(self.request, self.request.user, PASSKEY_ADDED, name=credential.name)
+        # Success feedback + a chance to name it, instead of silently closing.
+        return self.command_response(ajax_modal_replace(self.request, 'auth:name_passkey',
+                                                        slug=f'pk-{credential.pk}'))
+
+    def button_rename_webauthn(self, id, **_kwargs):
+        credential = WebauthnCredential.objects.filter(id=id, user=self.request.user).first()
+        if not credential:
+            return self.command_response()
+        return self.command_response(ajax_modal_replace(self.request, 'auth:name_passkey',
+                                                        slug=f'pk-{credential.pk}'))
+
     def button_remove_webauthn(self, id, **_kwargs):
-        # The user's own only: with a passkey as the only second factor, deleting someone else's would leave them on
-        # their password alone.
-        WebauthnCredential.objects.filter(id=id, user=self.request.user).delete()
-        return self.command_response('reload')
+        credential = WebauthnCredential.objects.filter(id=id, user=self.request.user).first()
+        if not credential:
+            return self.command_response()
+        return self.message(f'Remove passkey "{credential}"? You will no longer be able to sign in with it.',
+                            title='Remove passkey',
+                            buttons=[modal_button_method('Remove', 'confirm_remove_webauthn', 'btn-danger', id=id),
+                                     modal_button('Cancel', 'close', 'btn-secondary')])
+
+    def button_confirm_remove_webauthn(self, id, **_kwargs):
+        credential = WebauthnCredential.objects.filter(id=id, user=self.request.user).first()
+        if credential:
+            credential.delete()
+            notify_security_change(self.request, self.request.user, PASSKEY_REMOVED, name=credential.name)
+        return self.button_refresh_modal()
 
     def get_modal_buttons(self):
-        return [modal_button_method('Add Credential', 'add_webauthn', 'btn btn-success',
-                                    font_awesome='fas fa-user-plus'),
-                modal_button('Cancel', 'close', 'btn-secondary', font_awesome='fas fa-times')]
+        buttons = []
+        if self.passkeys_allowed():
+            buttons.append(modal_button_method('Add passkey', 'add_webauthn', 'btn btn-success',
+                                               font_awesome='fas fa-key'))
+        buttons.append(modal_button('Close', 'close', 'btn-secondary', font_awesome='fas fa-times'))
+        return buttons
 
 
-class Modal2FARemove(SignedInMixin, CustomiseMixin, Modal):
+class PasskeyNameModal(AuthGateMixin, AjaxMessagesMixin, CustomiseMixin, FormModal):
+
+    form_class = PasskeyNameForm
+
+    def process_slug_kwargs(self):
+        self.credential = WebauthnCredential.objects.filter(pk=self.slug.get('pk'),
+                                                            user=self.request.user).first()
+        return self.credential is not None
+
+    def get_initial(self):
+        return {'name': self.credential.name}
+
+    def form_valid(self, form):
+        self.credential.name = form.cleaned_data['name']
+        self.credential.save()
+        return self.modal_redirect('auth:user_devices')
+
+    def button_cancel(self, **_kwargs):
+        # Skip naming: the default name stands.
+        return self.modal_redirect('auth:user_devices')
+
+
+class Modal2FARemove(AuthGateMixin, CustomiseMixin, Modal):
 
     modal_title = 'Remove 2FA'
 
     def button_confirm(self, **_kwargs):
-        # Every second factor: a passkey left behind still counts as one, so the user would still be asked for it.
-        TOTPDevice.objects.filter(user=self.request.user).delete()
-        WebauthnCredential.objects.filter(user=self.request.user).delete()
-        RememberDeviceCookie.objects.filter(user=self.request.user).delete()
+        remove_second_factors(self.request.user)
         self.request.session.pop('authentication_method', None)
+        notify_security_change(self.request, self.request.user, TWO_FACTOR_REMOVED)
         return self.command_response('reload')
 
     def get_modal_buttons(self):
@@ -228,18 +379,26 @@ class Modal2FARemove(SignedInMixin, CustomiseMixin, Modal):
                 modal_button('Cancel', 'close', 'btn-secondary')]
 
     def modal_content(self):
-        return 'Are you sure you want to remove the protection of two-factor authentication?'
+        removals = describe_second_factors(self.request.user)
+        message = 'Are you sure you want to remove the protection of two-factor authentication?'
+        if removals:
+            message += f'<br>This will remove {", ".join(removals)}.'
+        return mark_safe(message)
 
 
 class Modal2FA(WebAuthnMixin, AjaxMessagesMixin, CustomiseMixin, SuccessRedirectMixin, FormModal):
     form_class = Form2FA
     modal_title = '2FA Code'
+    mode_titles = {'choice': 'Two-factor setup', 'totp_new': 'Two-factor setup',
+                   'passkey_only': "Confirm it's you", 'unavailable': "Confirm it's you"}
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.user = None
         self._locked = False
-        self._signing_in = False
+        self._mode = None
+        self._passkeys = None
+        self._code_device = None
 
     def dispatch(self, request, *args, **kwargs):
         if CookieBackend.get_part_login(request):
@@ -247,18 +406,17 @@ class Modal2FA(WebAuthnMixin, AjaxMessagesMixin, CustomiseMixin, SuccessRedirect
             # already-authenticated one (e.g. opening admin while still signed in
             # via Microsoft). Drop the stale session so 2FA completes as the right
             # user and auth_login doesn't flush the new authentication_method.
-            self._signing_in = True
             try:
                 self.user = CookieBackend.get_part_login_user(request)
             except ObjectDoesNotExist:
-                return self._login_redirect()
+                return login_redirect(self)
             if request.user.is_authenticated and request.user.pk != self.user.pk:
                 auth_logout(request)
                 CookieBackend.set_part_login(request, self.user.get_username())
         elif self.request.user.is_authenticated:
             self.user = self.request.user
         else:
-            return self._login_redirect()
+            return login_redirect(self)
         # Throttle the second factor: a correct password alone must not buy an
         # unlimited number of TOTP/WebAuthn guesses (a 6-digit code is otherwise
         # brute-forceable). Scoped to the user (use_ip=False), not the shared IP,
@@ -269,48 +427,86 @@ class Modal2FA(WebAuthnMixin, AjaxMessagesMixin, CustomiseMixin, SuccessRedirect
         return super().dispatch(request, *args, **kwargs)
 
     def _login_redirect(self):
-        if not is_ajax(self.request):
-            return HttpResponseRedirect(reverse('auth:login'))
-        return self.command_response('redirect', url=reverse('auth:login'))
+        return login_redirect(self)
+
+    def complete_login(self):
+        """Every way of passing this modal ends here: one place records the
+        registered backend path and the '2fa' marker."""
+        self.request.session.pop('totp_setup', None)
+        FailedLoginAttempt.clear_failed_attempts(self.request, self.user, use_ip=False)
+        CookieBackend.delete_part_login(self.request)
+        auth_login(self.request, self.user, backend=get_cookie_backend_path())
+        # auth_login only rotates the key for a session that wasn't already this
+        # user's -- a step-up (cookie session) or a signed-in first-factor setup
+        # keeps its id otherwise. mark_2fa is the one place that upgrades a
+        # session, rotation included.
+        CookieBackend.mark_2fa(self.request)
 
     @ajax_method
     def auth(self, **kwargs):
         if self._locked:
             return self.error_message(self._locked)
+        if not self.usable_passkeys():
+            return self.command_response()
+        if 'auth_challenge' not in self.request.session:
+            # Consumed by an earlier success (double-submit, prompt + button):
+            # nothing can verify without it, so it isn't a guess -- don't count
+            # it toward the lockout.
+            return self.error_message('This passkey request has expired -- please try again')
         if self.check_authentication(self.user):
-            FailedLoginAttempt.clear_failed_attempts(self.request, self.user, use_ip=False)
-            CookieBackend.delete_part_login(self.request)
-            auth_login(self.request, self.user, backend=get_cookie_backend_path())
-            self.request.session['authentication_method'] = '2fa'
+            self.complete_login()
             return self.success_response()
         # A failed WebAuthn assertion is a second-factor guess like a wrong TOTP
         # code: count it against the user (use_ip=False) so it shares the 2FA
         # lockout rather than allowing unlimited attempts.
         FailedLoginAttempt.add_failed_attempt(self.request, self.user, use_ip=False)
-        return self.error_message(f'Could not log in with credential<br>{self.last_error}')
+        return self.error_message(f'Could not sign in with passkey<br>{self.last_error}')
+
+    def totp_allowed(self):
+        return self.customisation_class.allow_totp(self.user)
+
+    def usable_passkeys(self):
+        # Fetched once per request (mode, form and auto-prompt all need it).
+        # Passkeys stop counting when allow_passkeys says no, matching
+        # has_second_factor.
+        if self._passkeys is None:
+            self._passkeys = list(get_user_authenticators(self.user, self.request)) if self.passkeys_allowed() else []
+        return self._passkeys
+
+    def get_mode(self):
+        if self._mode is None:
+            # Fetched once: the mode and the form (get_device) both need it.
+            self._code_device = user_code_device(self.user)
+            if self._locked:
+                self._mode = 'locked'
+            elif self._code_device:
+                self._mode = 'totp'
+            elif self.usable_passkeys():
+                # An existing passkey alone satisfies the second factor. TOTP
+                # enrolment is deliberately NOT offered here: a password-only
+                # attacker must not be able to add their own factor to an
+                # account that already has one.
+                self._mode = 'passkey_only'
+            elif has_second_factor(self.user, self.request):
+                # They have one, but nothing this host can check (a passkey made
+                # for another host). Refused, not offered enrolment, for the
+                # same reason.
+                self._mode = 'unavailable'
+            elif self.totp_allowed() and (self.request.session.get('totp_setup') or not self.passkeys_allowed()):
+                # Only the session flag (set by the choice screen) or the policy
+                # selects enrolment -- never a stray unconfirmed row, which would
+                # turn every choice-screen button into a no-op.
+                self._mode = 'totp_new'
+            else:
+                # Also reached with neither factor allowed: the choice screen
+                # then offers nothing and says so.
+                self._mode = 'choice'
+        return self._mode
 
     def get_device(self):
-        """The TOTP device whose code this step takes, or None when it must take a passkey only.
-
-        While signing in, a user with no TOTP device is shown a new one's QR code to enrol, but only a user with no
-        second factor at all: one whose second factor is a passkey would otherwise be enrolled here by whoever holds
-        their password, which is the password alone getting in. A user already signed in may add an app beside a
-        passkey.
-        """
-        guard = self._signing_in and has_second_factor(self.user)
-        device = TOTPDevice.objects.filter(user=self.user).first()
-        if self.request.method != 'POST' and device and not device.confirmed:
-            device.delete()
-            device = None
-        if device and not device.confirmed and guard:
-            device.delete()
-            device = None
-        if not device:
-            if guard:
-                return None
-            device = TOTPDevice(user=self.user, confirmed=False)
-            device.save()
-        return device
+        if self.get_mode() == 'totp':
+            return self._code_device
+        return pending_totp_device(self.request, self.user)
 
     @staticmethod
     def allowed_remember(_user):
@@ -318,8 +514,77 @@ class Modal2FA(WebAuthnMixin, AjaxMessagesMixin, CustomiseMixin, SuccessRedirect
         return True
 
     def get_form_kwargs(self):
-        return dict(**super().get_form_kwargs(), request=self.request, device=self.get_device(),
-                    allowed_remember=self.allowed_remember(self.user), locked=self._locked)
+        mode = self.get_mode()
+        self.modal_title = self.mode_titles.get(mode, '2FA Code')
+        kwargs = dict(**super().get_form_kwargs(), request=self.request, mode=mode,
+                      allowed_remember=self.allowed_remember(self.user), locked=self._locked)
+        if mode in ('totp', 'totp_new'):
+            kwargs['device'] = self.get_device()
+        if mode == 'totp':
+            kwargs['has_passkey'] = bool(self.usable_passkeys())
+        elif mode == 'totp_new':
+            kwargs['back_button'] = bool(self.request.session.get('totp_setup')) and self.passkeys_allowed()
+        elif mode == 'choice':
+            kwargs['allow_passkeys'] = self.passkeys_allowed()
+            kwargs['allow_totp'] = self.totp_allowed()
+        return kwargs
+
+    def get(self, request, *args, **kwargs):
+        # Fire the browser's passkey prompt on load only when verifying an
+        # existing passkey -- never over the setup screens.
+        if self.get_mode() in ('totp', 'passkey_only') and self.usable_passkeys():
+            command = self.authentication_command(self.usable_passkeys())
+            if command:
+                self.page_commands.append(command)
+        return super().get(request, *args, **kwargs)
+
+    def button_use_passkey(self, **_kwargs):
+        if self._locked:
+            return self.error_message(self._locked)
+        authenticators = self.usable_passkeys()
+        if not authenticators:
+            return self.command_response()
+        return self.command_response(self.authentication_command(authenticators))
+
+    def button_setup_passkey(self, **_kwargs):
+        if self._locked:
+            return self.error_message(self._locked)
+        if self.get_mode() != 'choice' or not self.passkeys_allowed():
+            # Server-side re-check: only a user with no existing factor may
+            # enrol a new one from this modal.
+            return self.command_response()
+        return self.command_response(self.registration_command(self.user))
+
+    def button_setup_totp(self, **_kwargs):
+        if self._locked:
+            return self.error_message(self._locked)
+        if self.get_mode() != 'choice' or not self.totp_allowed():
+            return self.command_response()
+        self.request.session['totp_setup'] = True
+        self._mode = None
+        return self.button_refresh_modal(whole_modal=True)
+
+    def button_setup_back(self, **_kwargs):
+        self.request.session.pop('totp_setup', None)
+        TOTPDevice.objects.filter(user=self.user, confirmed=False).delete()
+        self._mode = None
+        return self.button_refresh_modal(whole_modal=True)
+
+    @ajax_method
+    def register(self, **_kwargs):
+        if self._locked:
+            return self.error_message(self._locked)
+        if self.get_mode() != 'choice' or not self.passkeys_allowed():
+            return self.command_response()
+        credential = self.register_credential(self.user)
+        if not credential:
+            return self.error_message(f'Could not register passkey<br>{self.last_error}')
+        # First factor of any kind: registering it completes the login. The
+        # default name stands; it can be renamed under Passkeys & trusted
+        # devices later.
+        self.complete_login()
+        notify_security_change(self.request, self.user, PASSKEY_ADDED, name=credential.name)
+        return self.success_response()
 
     def form_invalid(self, form):
         # An incorrect code is a brute-force guess: record it against the user
@@ -330,17 +595,27 @@ class Modal2FA(WebAuthnMixin, AjaxMessagesMixin, CustomiseMixin, SuccessRedirect
         return super().form_invalid(form)
 
     def button_cancel(self, **_kwargs):
-        # Safe pop: button_cancel is reachable with no part_login set (an already
-        # authenticated user opening the 2FA modal), where a bare del would KeyError.
+        # Abandon a half-done enrolment: the flag and the unconfirmed secret go
+        # together, so the next login starts clean on the choice screen.
+        self.request.session.pop('totp_setup', None)
+        TOTPDevice.objects.filter(user=self.user, confirmed=False).delete()
+        if not CookieBackend.get_part_login(self.request) and self.request.user.is_authenticated:
+            # A signed-in user backing out of setup/step-up keeps their session;
+            # only a mid-login cancel abandons the login. On a full page (a
+            # step-up redirect) there's no modal to close, so leave the page.
+            if self.request.POST.get('modal_type') == 'no-parent':
+                return self.command_response('redirect', url=get_custom_auth().login_redirect_url(self.request))
+            return self.command_response('close')
         CookieBackend.delete_part_login(self.request)
         auth_logout(self.request)
         self.add_command('close')
         return self.command_response('show_modal', modal=reverse('auth:login'))
 
     def form_valid(self, form):
-        FailedLoginAttempt.clear_failed_attempts(self.request, self.user, use_ip=False)
-        CookieBackend.delete_part_login(self.request)
-        auth_login(self.request, self.user, backend=get_cookie_backend_path())
+        enrolled = self.get_mode() == 'totp_new'
+        self.complete_login()
+        if enrolled:
+            notify_security_change(self.request, self.user, TOTP_ENROLLED)
         if form.cleaned_data.get('remember'):
             return self.command_response(ajax_modal_replace(self.request, 'auth:confirm_remember',
                                                             modal_type=self.request.POST.get('modal_type')))
@@ -349,29 +624,38 @@ class Modal2FA(WebAuthnMixin, AjaxMessagesMixin, CustomiseMixin, SuccessRedirect
         return response
 
 
-class Change2FA(AjaxMessagesMixin, CustomiseMixin, SuccessRedirectMixin, FormModal):
+class Change2FA(AuthGateMixin, AjaxMessagesMixin, CustomiseMixin, SuccessRedirectMixin, FormModal):
+    """Enrol a new authenticator-app secret. Also serves a passkey-only user
+    adding TOTP as a device-independent backup factor (the menu offers it as
+    'Set up authenticator app')."""
 
     form_class = Form2FA
-    modal_title = 'Change 2FA Code'
+    modal_title = 'Change authenticator app'
+
+    def dispatch(self, request, *args, **kwargs):
+        # The menu hides this when allow_totp says no; refuse a direct request too.
+        if request.user.is_authenticated and not self.customisation_class.allow_totp(request.user):
+            if not is_ajax(request):
+                raise PermissionDenied
+            return self.command_response('message', text='Authenticator apps are not available for your account.')
+        return super().dispatch(request, *args, **kwargs)
 
     def button_cancel(self, **_kwargs):
         return self.command_response('close')
 
     def form_valid(self, form):
-        TOTPDevice.objects.filter(user=self.request.user, confirmed=True).exclude(id=form.device.id).delete()
+        replaced = TOTPDevice.objects.filter(user=self.request.user, confirmed=True).exclude(id=form.device.id)
+        event = TOTP_CHANGED if replaced.exists() else TOTP_ENROLLED
+        replaced.delete()
+        notify_security_change(self.request, self.request.user, event)
         return self.command_response('close')
 
-    def get_device(self):
-        if self.request.method == 'POST':
-            device = TOTPDevice.objects.filter(user=self.request.user, confirmed=False).first()
-        else:
-            TOTPDevice.objects.filter(user=self.request.user, confirmed=False).delete()
-            device = TOTPDevice(user=self.request.user, confirmed=False)
-            device.save()
-        return device
-
     def get_form_kwargs(self):
-        return dict(**super().get_form_kwargs(), request=self.request, device=self.get_device(), allowed_remember=False)
+        if not user_has_totp(self.request.user):
+            self.modal_title = 'Set up authenticator app'
+        return dict(**super().get_form_kwargs(), request=self.request,
+                    device=pending_totp_device(self.request, self.request.user),
+                    mode='totp_new', allowed_remember=False)
 
 
 class ModalLoginView(CustomiseMixin, SuccessRedirectMixin, FormModal, LoginView):
@@ -402,7 +686,9 @@ class ModalLoginView(CustomiseMixin, SuccessRedirectMixin, FormModal, LoginView)
             # Blocked by policy, not a wrong password: show the SSO message but
             # don't count it toward the brute-force lockout.
             return super().form_invalid(form)
-        FailedLoginAttempt.add_failed_attempt(self.request, self._user)
+        if not self._locked:
+            # Re-trying while locked must not perpetually extend the lockout.
+            FailedLoginAttempt.add_failed_attempt(self.request, self._user)
         return super().form_invalid(form)
 
     def dispatch(self, request, *args, **kwargs):
@@ -455,7 +741,12 @@ class ModalLoginView(CustomiseMixin, SuccessRedirectMixin, FormModal, LoginView)
 class ModalPasswordChangeView(CustomiseMixin, FormModal, PasswordChangeView):
     form_class = CrispyPasswordChangeForm
     modal_title = 'Change password'
+    # PasswordChangeView's default is reverse_lazy('password_change_done'), a URL
+    # consumers don't route; the redirect it builds is discarded for the command
+    # response anyway.
+    success_url = '/'
 
     def form_valid(self, form):
         PasswordChangeView.form_valid(self, form)
+        notify_security_change(self.request, self.request.user, PASSWORD_CHANGED)
         return self.command_response('reload')

@@ -52,12 +52,15 @@ def add_user_columns(table):
         'id',
         'username',
         DatatableColumn(column_name='TOTP', title='TOTP',
-                        annotations={'TOTP': Count('totpdevice__id', filter=Q(totpdevice__confirmed=True))}),
+                        annotations={'TOTP': Count('totpdevice__id', filter=Q(totpdevice__confirmed=True), distinct=True)}),
+        DatatableColumn(column_name='Passkeys', title='Passkeys',
+                        annotations={'Passkeys': Count('webauthn__id', distinct=True)}),
         Cookies(column_name='Cookies'),
         Optional2fa(column_name='2FA', title='2FA'),
         Password(column_name='Password'),
         'last_login',
         EditColumn(modal_name='auth:invite_user_confirm', button_text='Invite'),
+        EditColumn(modal_name='auth:reset_user_2fa', button_text='Reset 2FA', css_class='btn btn-sm btn-outline-danger'),
         EditColumn(modal_name='auth:user'),
     )
 
