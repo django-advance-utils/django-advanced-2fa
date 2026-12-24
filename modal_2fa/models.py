@@ -149,7 +149,10 @@ class FailedLoginAttempt(models.Model):
     @classmethod
     def clear_failed_attempts(cls, request, user, use_ip=True):
         if use_ip:
-            cls.objects.filter(Q(ip_address=get_client_ip_address(request)) | Q(user=user)).delete()
+            query = Q(ip_address=get_client_ip_address(request))
+            if user:   # Q(user=None) would match every address's own counter
+                query |= Q(user=user)
+            cls.objects.filter(query).delete()
         elif user:
             # User-scoped clear: leave the shared-IP counter alone (it may be
             # tracking other clients behind the same NAT).

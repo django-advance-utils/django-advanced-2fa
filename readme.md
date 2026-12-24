@@ -348,7 +348,7 @@ held at the 2FA step rather than let in on a password.
   second factors.
 - Account owners are emailed when their sign-in security changes. Set `security_notifications = False` to stop it.
 - A user whose only second factor is another django-otp device (backup codes, HOTP) is asked for its code. Before,
-  they were asked for a passkey they did not have.
+  they were asked for a passkey they did not have. A user with an authenticator app is asked for that app's code only.
 
 ### Upgrading to 1.1
 

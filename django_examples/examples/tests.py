@@ -1127,6 +1127,50 @@ class CodeDeviceTest(UserMixin, TestCase):
         assert not StaticDevice.objects.exists()
 
 
+class PaddedUsernameLockoutTest(UserMixin, TestCase):
+    """The form strips and normalises the username, so the lockout must look the user up the same way."""
+
+    # Padded either side, and full-width letters that normalise to the plain ones.
+    variants = (' test@test.com', 'test@test.com ', '\uff54est@test.com')
+
+    def test_locked_user_is_refused_however_the_name_is_typed(self):
+        user = self.create_user()
+        FailedLoginAttempt.objects.create(user=user, failed_attempts=11,
+                                          locked_time=timezone.now() + datetime.timedelta(minutes=5))
+        for username in self.variants:
+            with self.subTest(username=username):
+                self.client.post(reverse('auth:login'), {**test_user, 'username': username})
+                assert SESSION_KEY not in self.client.session
+
+    def test_failures_count_against_the_user(self):
+        user = self.create_user()
+        for username in self.variants:
+            self.client.post(reverse('auth:login'), {'username': username, 'password': 'wrong'})
+        assert FailedLoginAttempt.objects.get(user=user).failed_attempts == len(self.variants)
+
+    def test_clearing_without_a_user_leaves_other_addresses(self):
+        FailedLoginAttempt.objects.create(ip_address='203.0.113.5', failed_attempts=3)
+        FailedLoginAttempt.clear_failed_attempts(RequestFactory().get('/'), None)
+        assert FailedLoginAttempt.objects.filter(ip_address='203.0.113.5').exists()
+
+
+class PasskeyNamingUrlTest(UserMixin, TestCase):
+
+    def test_passkey_is_added_when_the_naming_url_is_not_mounted(self):
+        from django.urls import NoReverseMatch
+        user = self.create_user()
+        self.login_as(user, method='password')
+        verified = mock.Mock(credential_public_key=b'pub', credential_id=b'cid', sign_count=0)
+        with mock.patch('modal_2fa.webauthn.verify_registration_response', return_value=verified), \
+                mock.patch('modal_2fa.webauthn.WebAuthnMixin.get_challenge', return_value=b''), \
+                mock.patch('modal_2fa.auth.ajax_modal_replace', side_effect=NoReverseMatch):
+            response = self.client.post(reverse('auth:user_devices'), {
+                'ajax_method': 'register', 'data': json.dumps({'response': {}})}, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        assert response.status_code == 200
+        assert user.webauthn.count() == 1
+        assert self.client.session[SESSION_KEY] == str(user.pk)      # still signed in
+
+
 class UnusableFactorTest(UserMixin, TestCase):
     """A user whose only second factor is a passkey made for another host is refused here, not offered a new one."""
 

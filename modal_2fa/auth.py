@@ -3,11 +3,12 @@ from ajax_helpers.utils import is_ajax
 from django.core.handlers.wsgi import WSGIRequest
 from django.contrib.auth import login as auth_login, logout as auth_logout
 from django.contrib.auth import get_user_model, authenticate
+from django.contrib.auth.forms import UsernameField
 from django.contrib.auth.views import PasswordResetConfirmView, LoginView, PasswordResetView, PasswordChangeView
 from django.core.exceptions import PermissionDenied
 from django.db.models import ObjectDoesNotExist
 from django.http import HttpResponseForbidden, HttpResponseRedirect
-from django.urls import reverse
+from django.urls import NoReverseMatch, reverse
 from django.utils.safestring import mark_safe
 from django.template.loader import render_to_string
 from django_modals.messages import AjaxMessagesMixin
@@ -307,8 +308,12 @@ class UserDevices(AuthGateMixin, WebAuthnMixin, AjaxMessagesMixin, CustomiseMixi
             CookieBackend.mark_2fa(self.request)
         notify_security_change(self.request, self.request.user, PASSKEY_ADDED, name=credential.name)
         # Success feedback + a chance to name it, instead of silently closing.
-        return self.command_response(ajax_modal_replace(self.request, 'auth:name_passkey',
-                                                        slug=f'pk-{credential.pk}'))
+        try:
+            return self.command_response(ajax_modal_replace(self.request, 'auth:name_passkey',
+                                                            slug=f'pk-{credential.pk}'))
+        except NoReverseMatch:
+            # A project that lists the auth URLs itself may not have this one. The passkey is saved: show it.
+            return self.button_refresh_modal()
 
     def button_rename_webauthn(self, id, **_kwargs):
         credential = WebauthnCredential.objects.filter(id=id, user=self.request.user).first()
@@ -672,6 +677,15 @@ class ModalLoginView(CustomiseMixin, SuccessRedirectMixin, FormModal, LoginView)
         self._sso_only = False
         super().__init__(*args, **kwargs)
 
+    @staticmethod
+    def posted_user(username):
+        """The user this login is for, or None: found from the username as the form will clean it (stripped and
+        normalised). Looked up as typed, a padded username finds nobody and slips past that user's lockout."""
+        try:
+            return UserModel._default_manager.get_by_natural_key(UsernameField().to_python(username))
+        except ObjectDoesNotExist:
+            return None
+
     def button_logout(self, **_kwargs):
         auth_logout(self.request)
         return self.command_response('reload')
@@ -696,7 +710,7 @@ class ModalLoginView(CustomiseMixin, SuccessRedirectMixin, FormModal, LoginView)
             # A part login left from an earlier attempt must not stand for this one: form_invalid takes one as "the
             # password was right", and would stop counting failures for whatever password is tried now.
             CookieBackend.delete_part_login(request)
-            self._user = UserModel.objects.filter(username=self.request.POST['username']).first()
+            self._user = self.posted_user(request.POST['username'])
             # Logging in as a different user while already authenticated: drop the
             # current session first so the new login (and any 2FA step) can't bind
             # to the previously signed-in identity.
