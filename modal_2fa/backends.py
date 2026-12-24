@@ -1,25 +1,46 @@
 from django.contrib.auth.backends import ModelBackend
 from django.contrib.auth import get_user_model
-from django_otp import user_has_device
+from django_otp import devices_for_user, user_has_device
+from django_otp.plugins.otp_totp.models import TOTPDevice
 
-from .models import RememberDeviceCookie, WebauthnCredential
+from .models import RememberDeviceCookie
 from .utils import get_custom_auth
+from .webauthn import user_has_passkey, user_may_use_passkeys
 
 UserModel = get_user_model()
 
 
+def user_has_totp(user):
+    return TOTPDevice.objects.filter(user=user, confirmed=True).exists()
+
+
+def user_code_device(user):
+    """The confirmed device whose code ``Modal2FA`` takes from ``user``, or None.
+
+    Their authenticator app, or failing that any other django-otp device that checks a typed code (backup codes,
+    HOTP, a YubiKey). One that has to send a challenge first (email, SMS) is not offered: nothing here sends it.
+    """
+    device = TOTPDevice.objects.filter(user=user, confirmed=True).first()
+    if device:
+        return device
+    return next((d for d in devices_for_user(user, confirmed=True) if not d.is_interactive()), None)
+
+
 def has_second_factor(user, request=None):
-    """Whether ``user`` has set up a second factor: a confirmed OTP device, or a passkey.
+    """Whether ``user`` has set up a second factor: a confirmed OTP device of any kind, or a passkey.
 
     django-otp's ``user_has_device`` knows nothing of WebAuthn credentials, so on its own it lets a user
     whose only second factor is a passkey in on a password, wherever 2FA is optional for them.
+
+    Passkeys only count while ``allow_passkeys`` permits them: one the user may no longer sign in with isn't a
+    factor they can present.
 
     A passkey counts under any rp id, not only this request's: where ``webauthn_rp_id`` varies by host, a user
     reachable on two hosts would otherwise get in on a password on the one their passkey was not made for. There
     they are refused instead (``Modal2FA`` offers neither a code nor enrolment to such a user), which fails closed.
     ``request`` is unused, kept so callers can pass it if the rule ever comes to depend on the host.
     """
-    return user_has_device(user) or WebauthnCredential.objects.filter(user=user).exists()
+    return user_has_device(user) or (user_may_use_passkeys(user) and user_has_passkey(user))
 
 
 class CookieBackend(ModelBackend):
@@ -29,6 +50,14 @@ class CookieBackend(ModelBackend):
     def __init__(self):
         super().__init__()
         self.customisation_class = get_custom_auth()
+
+    @staticmethod
+    def mark_2fa(request):
+        """Record that this session proved a second factor. The key is rotated,
+        as auth_login does, so a session id known before the upgrade doesn't
+        inherit the standing the admin and Wagtail gates accept."""
+        request.session.cycle_key()
+        request.session['authentication_method'] = '2fa'
 
     @staticmethod
     def get_part_login(request):
@@ -69,12 +98,16 @@ class CookieBackend(ModelBackend):
                 request.session['authentication_method'] = 'cookie'
                 return user
             elif not has_second_factor(user, request) and self.customisation_class.user_2fa_optional(user):
+                # No gate accepts 'password' (admin wants '2fa', Wagtail
+                # '2fa'/'microsoft') -- this is recorded for display and so the
+                # session's standing is explicit rather than an absent key.
+                request.session['authentication_method'] = 'password'
                 return user
             elif user:
                 self.set_part_login(request, user.username)
         else:
             if device.verify_token(token):
-                request.session['authentication_method'] = '2fa'
+                self.mark_2fa(request)
                 if request.user.is_authenticated:
                     user = request.user
                 else:
